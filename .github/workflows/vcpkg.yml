@@ -9,7 +9,6 @@ on:
         default: 'Manual dependency update'
 
 env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'  # 2026-06-09: forces Node 24 for all JS actions (mitigates Node 20 deprecation)
   VCPKG_COMMIT_ID: '120deac3062162151622ca4860575a33844ba10b'
 
 jobs:
@@ -30,7 +29,7 @@ jobs:
           echo "C:\Program Files\NASM" >> $GITHUB_PATH
 
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Clone RustDesk overlays
         run: |
@@ -61,7 +60,7 @@ jobs:
         shell: bash
 
       - name: Upload Installed Dependencies
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: vcpkg-export-${{ matrix.job.vcpkg-triplet }}
           path: ${{ github.workspace }}/installed/
