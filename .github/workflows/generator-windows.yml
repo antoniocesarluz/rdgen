@@ -13,10 +13,14 @@ on:
         required: true
         default: ''
         type: string
+      app_version:
+        description: 'custom app version string (overrides build version)'
+        required: false
+        default: ''
+        type: string
 
 
 env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'  # 2026-06-09: forces Node 24 for all JS actions (mitigates Node 20 deprecation)
   SCITER_RUST_VERSION: "1.75" # https://github.com/rustdesk/rustdesk/discussions/7503, also 1.78 has ABI change which causes our sciter version not working, https://blog.rust-lang.org/2024/03/30/i128-layout-update.html
   RUST_VERSION: "1.75" # sciter failed on m1 with 1.78 because of https://blog.rust-lang.org/2024/03/30/i128-layout-update.html
   CARGO_NDK_VERSION: "3.1.2"
@@ -28,9 +32,9 @@ env:
   # for arm64 linux because official Dart SDK does not work
   FLUTTER_ELINUX_VERSION: "3.16.9"
   TAG_NAME: "${{ inputs.upload-tag }}"
-  VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+  VCPKG_BINARY_SOURCES: "clear"
   # vcpkg version: 2024.07.12
-  VCPKG_COMMIT_ID: "${{ inputs.version == 'master' && '9e593bb18ea69cc5095e012465dcd675a822ed0d' || '120deac3062162151622ca4860575a33844ba10b' }}"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
   ARMV7_VCPKG_COMMIT_ID: "6f29f12e82a8293156836ad81cc9bf5af41fe836"
   VERSION: "${{ inputs.version }}"
   NDK_VERSION: "r28c"
@@ -46,7 +50,7 @@ jobs:
   setup:
     uses: ./.github/workflows/fetch-encrypted-secrets.yml
     with:
-      zip_url_json: '${{ inputs.zip_url }}'
+      zip_url_json: ${{ inputs.zip_url }}
 
   generate-bridge:
     uses: ./.github/workflows/bridge.yml
@@ -57,6 +61,7 @@ jobs:
     needs: setup
     uses: ./.github/workflows/third-party-RustDeskTempTopMostWindow.yml
     with:
+      rustdesk-version: ${{ inputs.version }}
       upload-artifact: true
       target: windows-2022
       configuration: Release
@@ -80,14 +85,16 @@ jobs:
               target: x86_64-pc-windows-msvc,
               os: windows-2022,
               arch: x86_64,
+              flutter-arch: x64,
               vcpkg-triplet: x64-windows-static,
+              build-args: "--vram",
             }
           # - { target: aarch64-pc-windows-msvc, os: windows-2022, arch: aarch64 }
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: encrypted-secrets-zip
 
@@ -99,7 +106,7 @@ jobs:
       - name: Finalize and Cleanup zip/json
         if: always() # Run even if previous steps fail
         continue-on-error: true
-        uses: fjogeleit/http-request-action@v1
+        uses: fjogeleit/http-request-action@v2
         with:
           url: "${{ secrets.GENURL }}/cleanzip"
           method: 'POST'
@@ -107,7 +114,7 @@ jobs:
           data: '{"uuid": "${{ env.uuid }}"}'
 
       - name: Export GitHub Actions cache environment variables
-        uses: actions/github-script@v6
+        uses: actions/github-script@v9
         with:
           script: |
             core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
@@ -125,7 +132,7 @@ jobs:
 
       - name: Checkout source code
         if: ${{ env.VERSION != 'master' }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: rustdesk/rustdesk
           ref: refs/tags/${{ env.VERSION }}
@@ -133,10 +140,30 @@ jobs:
 
       - name: Checkout source code
         if: ${{ env.VERSION == 'master' }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: rustdesk/rustdesk
           submodules: recursive
+
+      - name: Set custom app version
+        continue-on-error: true
+        if: ${{ inputs.app_version != '' }}
+        shell: bash
+        run: |
+          sed -i -e 's|^version = ".*"|version = "${{ inputs.app_version }}"|' ./Cargo.toml
+          sed -i '/name = "rustdesk"/ {n; s/version = ".*"/version = "${{ inputs.app_version }}"/}' ./Cargo.lock
+          grep '^version = ' ./Cargo.toml
+
+      - name: Apply allow_custom_update patch
+        continue-on-error: true
+        if: ${{ env.update_public_key != '' }}
+        shell: bash
+        run: |
+          curl -sSL -o allow_custom_update.py https://raw.githubusercontent.com/bryangerlach/rdgen/refs/heads/master/.github/patches/allow_custom_update.py
+          python3 allow_custom_update.py \
+            --rustdesk-root . \
+            --update-url "${{ env.downloadLink}}/api/version/latest" \
+            --ed25519-public-key "${{ env.update_public_key }}"
 
       - name: Restore bridge files
         uses: actions/download-artifact@master
@@ -175,16 +202,15 @@ jobs:
           # ./flutter/windows/runner/Runner.rc
           sed -i -e 's|"RustDesk Remote Desktop"|"${{ env.appname }}"|' ./flutter/windows/runner/Runner.rc
           sed -i -e 's|VALUE "InternalName", "rustdesk" "\0"|VALUE "InternalName", "${{ env.appname }}" "\0"|' ./flutter/windows/runner/Runner.rc
-          sed -i -e 's|"rustdesk.exe"|"${{ env.filename }}"|' ./flutter/windows/runner/Runner.rc
+          sed -i -e 's|"rustdesk.exe"|"${{ env.appname }}"|' ./flutter/windows/runner/Runner.rc
           sed -i -e 's|"RustDesk"|"${{ env.appname }}"|' ./flutter/windows/runner/Runner.rc
           # ./src/lang/en.rs
-          # change powered by rustdek to powered by compname
-          if [ ! -z "${{ env.compname }}" ]; then
-            find ./src/lang -name "*.rs" -exec sed -i '/powered_by_me/s|RustDesk|${{ env.compname }}|g' {} \;
-          fi
+          # The in-app "Powered by" link is removed at runtime through
+          # hide-powered-by-me=Y in custom_.txt (see generate_custom_client),
+          # so the powered_by_me translations are left alone.
           find ./src/lang -name "*.rs" -exec sed -i -e 's|RustDesk|${{ env.appname }}|' {} \;
           sed -i -e 's|RustDesk|${{ env.appname }}|' ./res/msi/Package/License.rtf
-
+          
       - name: fix registry if appname has a space
         if: contains(env.appname, ' ')
         continue-on-error: true
@@ -205,6 +231,7 @@ jobs:
           sed -i -e 's|reg delete HKEY_CLASSES_ROOT\\\\.{ext} /f|reg delete \\\"HKEY_CLASSES_ROOT\\\\.{ext}\\\" /f|' ./src/platform/windows.rs
           sed -i -e 's|reg delete HKEY_CLASSES_ROOT\\\\{ext} /f|reg delete \\\"HKEY_CLASSES_ROOT\\\\{ext}\\\" /f|' ./src/platform/windows.rs
           
+
       - name: change company name
         if: env.compname != 'Purslane Ltd'
         continue-on-error: true
@@ -304,7 +331,7 @@ jobs:
           #sed -i '/intl:/a \ \ archive: ^3.6.1' ./flutter/pubspec.yaml
 
       - name: allow custom.txt
-        uses: nick-fields/retry@v3
+        uses: nick-fields/retry@v4
         with:
           timeout_minutes: 5
           max_attempts: 3
@@ -313,9 +340,17 @@ jobs:
           command: |
             Invoke-WebRequest -Uri https://raw.githubusercontent.com/bryangerlach/rdgen/refs/heads/master/.github/patches/allowCustom.py -OutFile allowCustom.py
             python allowCustom.py
+            Invoke-WebRequest -Uri https://raw.githubusercontent.com/bryangerlach/rdgen/refs/heads/master/.github/patches/forcePresetPassword.py -OutFile forcePresetPassword.py
+            python forcePresetPassword.py
             # Remove Setup Server Tip
             Invoke-WebRequest -Uri https://raw.githubusercontent.com/bryangerlach/rdgen/refs/heads/master/.github/patches/removeSetupServerTip.diff -OutFile removeSetupServerTip.diff
             git apply removeSetupServerTip.diff
+
+      - name: apply theme colors
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri https://raw.githubusercontent.com/bryangerlach/rdgen/refs/heads/master/.github/patches/themeColors.py -OutFile themeColors.py
+          python themeColors.py
 
       - name: Patch remote printer port to spool file
         shell: python
@@ -367,7 +402,7 @@ jobs:
                       print("Warning: RD_PRINTER_PORT not matched in RemotePrinter.cpp")
 
       - name: Install LLVM and Clang
-        uses: KyleMayes/install-llvm-action@v1
+        uses: KyleMayes/install-llvm-action@v2
         with:
           version: ${{ env.LLVM_VERSION }}
 
@@ -391,7 +426,9 @@ jobs:
         run: |
           cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))
           cd $(dirname $(dirname $(which flutter)))
-          [[ "3.24.5" == ${{env.FLUTTER_VERSION}} ]] && git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+          if [[ "3.24.5" == ${{env.FLUTTER_VERSION}} ]]; then
+            git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+          fi
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@v1
@@ -404,7 +441,15 @@ jobs:
         with:
           prefix-key: ${{ matrix.job.os }}
 
-      - name: Setup vcpkg with Github Actions binary cache
+      - name: Restore vcpkg installed cache
+        uses: actions/cache@v6
+        with:
+          path: C:\vcpkg\installed
+          key: vcpkg-windows-${{ env.VCPKG_COMMIT_ID }}-${{ matrix.job.vcpkg-triplet }}
+          restore-keys: |
+            vcpkg-windows-${{ env.VCPKG_COMMIT_ID }}-
+
+      - name: Setup vcpkg
         uses: lukka/run-vcpkg@v11
         with:
           vcpkgDirectory: C:\vcpkg
@@ -430,10 +475,17 @@ jobs:
           fi
           head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet }}-rel-out.log" || true
         shell: bash
+
+      - name: Save vcpkg installed cache
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: C:\vcpkg\installed
+          key: vcpkg-windows-${{ env.VCPKG_COMMIT_ID }}-${{ matrix.job.vcpkg-triplet }}
           
       - name: magick stuff
         if: ${{ env.iconlink_url != 'false' }}
-        uses: nick-fields/retry@v3
+        uses: nick-fields/retry@v4
         with:
           timeout_minutes: 5
           max_attempts: 3
@@ -449,47 +501,43 @@ jobs:
             mv ./res/64x64.png ./res/64x64.png.bak
             mv ./res/128x128.png ./res/128x128.png.bak
             mv ./res/128x128@2x.png ./res/128x128@2x.png.bak
-            magick ./res/icon.png -define icon:auto-resize=256,64,48,32,16 ./res/icon.ico
-            cp ./res/icon.ico ./res/tray-icon.ico
+            # every size Windows asks for at 100-200% scaling, so it never rescales on the fly
+            magick ./res/icon.png -define icon:auto-resize=256,128,96,64,48,40,32,24,20,16 ./res/icon.ico
+            # the tray decodes the largest entry of this file, so keep it a single 32x32 like upstream
+            # (a 256 entry here is shrunk to 16-24 px by the shell and comes out jagged)
+            magick ./res/icon.png -resize 32x32 ./res/tray-icon.ico
             magick ./res/icon.png -resize 32x32 ./res/32x32.png
             magick ./res/icon.png -resize 64x64 ./res/64x64.png
             magick ./res/icon.png -resize 128x128 ./res/128x128.png
-            magick ./res/128x128.png -resize 200% ./res/128x128@2x.png
+            magick ./res/icon.png -resize 256x256 ./res/128x128@2x.png
 
-
-      - name: ui.rs icon
-        if: ${{ env.iconlink_url != 'false' }}
-        continue-on-error: true
-        shell: bash
-        run: |
-          cp ./src/ui.rs ./src/ui.rs.bak
-          b64=$(base64 -w0 < ./res/icon.png)
-          perl -0777 -pe "s|iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHL[A-Za-z0-9+/=]+|$b64|g" -i.bak ./src/ui.rs
-          b64=""
 
       - name: fix connection delay
         continue-on-error: true
         if: ${{ env.delayFix == 'true' }}
         shell: bash
         run: |
-          # Precise fix: only extend the direct-connection condition with the
-          # key check, instead of globally replacing !key.is_empty() with
-          # false (which would also disable TCP encryption and UDP logic).
-          sed -i -e 's#if is_local || peer_nat_type == NatType::SYMMETRIC {#if is_local || peer_nat_type == NatType::SYMMETRIC || !key.is_empty() {#' ./src/client.rs
+          # Skip the optional secure_tcp handshake to the rendezvous server.
+          # The open-source rustdesk-server never sends KeyExchange, so when an
+          # access_token is set (third-party API login) the client waits for
+          # READ_TIMEOUT and fails with:
+          # "Failed to secure tcp: deadline has elapsed: Please try later(0)".
+          # Matches DVForge's delay fix. Safe on 1.4.x-1.5.x/master: the only
+          # !key.is_empty() occurrences in client.rs are the two secure_tcp gates.
+          sed -i -e 's|!key.is_empty()|false|' ./src/client.rs
           grep -n "key.is_empty()" ./src/client.rs || true
 
       - name: use X for offline display instead of orange circle
         if: env.xOffline == 'true'
-        uses: nick-fields/retry@v3
+        uses: nick-fields/retry@v4
         with:
           timeout_minutes: 5
           max_attempts: 3
           retry_wait_seconds: 15
           shell: pwsh
-          continue_on_error: true
           command: |
-            Invoke-WebRequest -Uri https://raw.githubusercontent.com/bryangerlach/rdgen/refs/heads/master/.github/patches/xoffline.diff -OutFile xoffline.diff
-            git apply xoffline.diff
+            Invoke-WebRequest -Uri https://raw.githubusercontent.com/bryangerlach/rdgen/refs/heads/master/.github/patches/xoffline.py -OutFile xoffline.py
+            python xoffline.py
 
       - name: removeNewVersionNotif
         continue-on-error: true
@@ -497,8 +545,7 @@ jobs:
         shell: bash
         run: | 
           sed -i -e 's|updateUrl.isNotEmpty|false|' ./flutter/lib/desktop/pages/desktop_home_page.dart
-          curl -sSfL https://raw.githubusercontent.com/antoniocesarluz/rdgen/master/.github/scripts/disable-update-check.py -o rdgen-disable-update.py
-          python rdgen-disable-update.py ./src/common.rs
+          #sed -i '/let (request, url) =/,/Ok(())/{/Ok(())/!d}' ./src/common.rs
 
       # - name: run as admin
       #   continue-on-error: true
@@ -518,10 +565,13 @@ jobs:
           #flutter pub upgrade win32
           flutter pub get
           flutter pub run flutter_launcher_icons
+          # flutter_launcher_icons writes app_icon.ico with a single 48x48 image, which the taskbar,
+          # the exe and the shortcuts then rescale; use the multi-size icon instead
+          cp ../res/icon.ico ./windows/runner/resources/app_icon.ico
           cd ..
 
       - name: Checkout printer-adapter crate
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: bryangerlach/rdgen
           ref: master
@@ -541,7 +591,7 @@ jobs:
       - name: Build rustdesk
         run: |
           # Windows: build RustDesk
-          python3 .\build.py --portable --hwcodec --flutter --vram --skip-portable-pack
+          python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec ${{ matrix.job.build-args }}
           mv ./flutter/build/windows/x64/runner/Release ./rustdesk
  
           # Download usbmmidd_v2.zip and extract it to ./rustdesk
@@ -583,10 +633,15 @@ jobs:
         run: |
           mv ./rustdesk/data/flutter_assets/assets/icon.svg ./rustdesk/data/flutter_assets/assets/icon.svg.bak
           magick ./res/icon.png ./rustdesk/data/flutter_assets/assets/icon.svg
+          # assets/icon.png is loaded before icon.svg (which above only wraps the 256 px png) by the
+          # title bar (16 px), the connection manager (30 px) and the tray; 48 px serves all three
+          # with at most a 3x downscale. icon.ico is picked up for the shortcuts.
+          magick ./res/icon.png -resize 48x48 ./rustdesk/data/flutter_assets/assets/icon.png
+          cp ./res/icon.ico ./rustdesk/data/flutter_assets/assets/icon.ico
 
       - name: logo stuff
         if: ${{ env.logolink_url != 'false' }}
-        uses: nick-fields/retry@v3
+        uses: nick-fields/retry@v4
         with:
           timeout_minutes: 5
           max_attempts: 3
@@ -623,33 +678,29 @@ jobs:
         continue-on-error: true
         shell: pwsh
         run: |
-          # Mesmo problema do bloco exe/msi: zip fora da pasta listada.
-          New-Item -ItemType Directory -Force -Path ./DllTmp | Out-Null
-          Compress-Archive -Path ./rustdesk/*.dll, ./rustdesk/*.exe -DestinationPath ./DllTmp/unsigned_files.zip -CompressionLevel Fastest
+          Compress-Archive -Path ./rustdesk/*.dll, ./rustdesk/*.exe -DestinationPath ./rustdesk/unsigned_files.zip -CompressionLevel Fastest
 
       - name: sign dlls
         continue-on-error: true
         shell: bash
         run: |
           if [ ! -z "${{ secrets.SIGN_BASE_URL }}" ] && [ ! -z "${{ secrets.SIGN_API_KEY }}" ]; then
-            curl --fail -X POST -F "file=@./DllTmp/unsigned_files.zip" \
+            curl -X POST -F "file=@./rustdesk/unsigned_files.zip" \
               -H "X-API-KEY: ${{ secrets.SIGN_API_KEY }}" \
               -m 900 \
-              "${{ secrets.SIGN_BASE_URL }}/sign/" -o ./DllTmp/signed_files.zip
+              "${{ secrets.SIGN_BASE_URL }}/sign/" -o ./rustdesk/signed_files.zip
           else
             echo "Signing skipped - signing URL or API key not configured"
-            cp ./DllTmp/unsigned_files.zip ./DllTmp/signed_files.zip
+            cp ./rustdesk/unsigned_files.zip ./rustdesk/signed_files.zip
           fi
 
       - name: unzip dlls
         continue-on-error: true
         shell: pwsh
         run: |
-          Expand-Archive -Path ./DllTmp/signed_files.zip -DestinationPath ./rustdesk/ -Force
-          Remove-Item ./rustdesk/unsigned_files.zip -ErrorAction SilentlyContinue
-          Remove-Item ./rustdesk/signed_files.zip -ErrorAction SilentlyContinue
-          Remove-Item ./DllTmp -Recurse -Force -ErrorAction SilentlyContinue
-          if (-not (Test-Path ./rustdesk/*.dll)) { throw "Round-trip perdeu as DLLs" }
+          Expand-Archive -Path ./rustdesk/signed_files.zip -DestinationPath ./rustdesk/ -Force
+          Remove-Item ./rustdesk/unsigned_files.zip
+          Remove-Item ./rustdesk/signed_files.zip
 
       - name: Create custom.txt file
         shell: bash
@@ -670,76 +721,60 @@ jobs:
           mv ./target/release/rustdesk-portable-packer.exe "./SignOutput/rustdesk.exe"
 
       - name: Add MSBuild to PATH
-        uses: microsoft/setup-msbuild@v2
+        uses: microsoft/setup-msbuild@v3
 
       - name: Build msi
-        # Sem continue-on-error: se o MSI nao sair, o upload quebra 2 passos
-        # depois com "Cannot find path SignOutput\*.msi" e a causa real fica
-        # escondida. O .msi e parte do entregavel.
+        continue-on-error: true
         if: env.UPLOAD_ARTIFACT == 'true'
-        shell: pwsh
+        env:
+          APP_VERSION: ${{ inputs.app_version }}
         run: |
-          $myappname = "${{ env.appname }}" -replace '\s','_'
-          Copy-Item "rustdesk/${{ env.appname }}.exe" "rustdesk/${myappname}.exe" -ErrorAction SilentlyContinue
-          Push-Location ./res/msi
-          python preprocess.py --app-name "$myappname" --arp -d ../../rustdesk
-          nuget restore msi.sln
-          # msbuild sem -restore: o restore e' feito pelo "nuget restore" acima.
-          # (Um "-restore" extra aqui re-dispara o restore e pode reavaliar o
-          # Version da solucao; o build de 16/out que gerou o .msi usou esta
-          # forma, entao manter ela minimiza as variaveis.)
-          msbuild msi.sln -p:Configuration=Release -p:Platform=x64 -p:TargetVersion=Windows10
-          # Copia/move aqui DENTRO de res/msi: os caminhos ./Package/bin/... e
-          # ../../SignOutput so resolvem com o cwd em res/msi. A versao
-          # original fazia isso depois do Pop-Location.
-          # Caminhos literais de proposito: uma variavel ($msi) chegava null no
-          # Test-Path nesta imagem do runner.
-          if (-not (Test-Path ./Package/bin/x64/Release/en-us/Package.msi)) {
-            throw "WiX nao gerou Package.msi em res/msi/Package/bin/x64/Release/en-us"
+          # MSI ProductVersion must be numeric, so strip build metadata such as
+          # "+078" here. The client/updater keeps the full version; the MSI uses
+          # the numeric base and preprocess.py adds its own revision.
+          $msiVersion = ''
+          if ($env:APP_VERSION -match '^(\d+)\.(\d+)\.(\d+)') {
+            $msiVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3])"
           }
-          Copy-Item ./Package/bin/x64/Release/en-us/Package.msi ../../SignOutput/rustdesk-latest.msi
-          Move-Item ./Package/bin/x64/Release/en-us/Package.msi ../../SignOutput/rustdesk.msi
-          Pop-Location
-          Get-FileHash ./SignOutput/rustdesk.msi -Algorithm SHA256 | Format-List | Out-String
+          pushd ./res/msi
+          if ($msiVersion) {
+            python preprocess.py --app-name "${{ env.appname }}" --arp -d ../../rustdesk --version "$msiVersion"
+          } else {
+            python preprocess.py --app-name "${{ env.appname }}" --arp -d ../../rustdesk
+          }
+          nuget restore msi.sln
+          msbuild msi.sln -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
+          cp ./Package/bin/x64/Release/en-us/Package.msi ../../SignOutput/rustdesk-latest.msi
+          mv ./Package/bin/x64/Release/en-us/Package.msi ../../SignOutput/rustdesk.msi
+          sha256sum ../../SignOutput/rustdesk.msi
 
       - name: zip exe and msi
         continue-on-error: true
         shell: pwsh
         run: |
-          # Zip fora da pasta listada: gravar o .zip dentro de ./SignOutput faz o
-          # proprio arquivo entrar no ensemble e o round-trip Compress/Expand
-          # perder o .msi (o mv seguinte morria com "Cannot find path
-          # SignOutput\rustdesk.msi"). Gera em ./SignTmp/ e traz de volta.
-          New-Item -ItemType Directory -Force -Path ./SignTmp | Out-Null
-          Compress-Archive -Path ./SignOutput/*.exe, ./SignOutput/*.msi -DestinationPath ./SignTmp/unsigned_files.zip -CompressionLevel Fastest
-          Get-ChildItem ./SignOutput | Select-Object Name, Length | Format-Table -AutoSize
+          Compress-Archive -Path ./SignOutput/*.exe, ./SignOutput/*.msi -DestinationPath ./SignOutput/unsigned_files.zip -CompressionLevel Fastest
 
       - name: sign exe and msi
         continue-on-error: true
         shell: bash
         run: |
           if [ ! -z "${{ secrets.SIGN_BASE_URL }}" ] && [ ! -z "${{ secrets.SIGN_API_KEY }}" ]; then
-            curl --fail -X POST -F "file=@./SignTmp/unsigned_files.zip" \
+            curl -X POST -F "file=@./SignOutput/unsigned_files.zip" \
               -H "X-API-KEY: ${{ secrets.SIGN_API_KEY }}" \
               -m 900 \
-              "${{ secrets.SIGN_BASE_URL }}/sign/" -o ./SignTmp/signed_files.zip
+              "${{ secrets.SIGN_BASE_URL }}/sign/" -o ./SignOutput/signed_files.zip
           else
             echo "Signing skipped - signing URL or API key not configured"
-            cp ./SignTmp/unsigned_files.zip ./SignTmp/signed_files.zip
+            cp ./SignOutput/unsigned_files.zip ./SignOutput/signed_files.zip
           fi
 
       - name: unzip exe and msi
         continue-on-error: true
         shell: pwsh
         run: |
-          Expand-Archive -Path ./SignTmp/signed_files.zip -DestinationPath ./SignOutput/ -Force
-          Remove-Item ./SignOutput/unsigned_files.zip -ErrorAction SilentlyContinue
-          Remove-Item ./SignOutput/signed_files.zip -ErrorAction SilentlyContinue
-          Remove-Item ./SignTmp -Recurse -Force -ErrorAction SilentlyContinue
-          # Falha aqui, e nao 2 passos depois no mv, com o motivo real.
-          if (-not (Test-Path ./SignOutput/*.exe)) { throw "Round-trip perdeu o .exe" }
-          if (-not (Test-Path ./SignOutput/*.msi)) { throw "Round-trip perdeu o .msi" }
-          Get-ChildItem ./SignOutput | Select-Object Name, Length | Format-Table -AutoSize
+          Expand-Archive -Path ./SignOutput/signed_files.zip -DestinationPath ./SignOutput/ -Force
+          Remove-Item ./SignOutput/unsigned_files.zip
+          Remove-Item ./SignOutput/signed_files.zip
 
       - name: rename rustdesk.exe to filename.exe
         run: |
@@ -750,86 +785,29 @@ jobs:
         run: |
           mv ./SignOutput/rustdesk.msi "./SignOutput/${{ env.filename }}.msi" || echo "rustdesk"
 
-
       - name: send file to rdgen server
         if: ${{ env.rdgen == 'true' }}
-        uses: nick-fields/retry@v3
+        uses: nick-fields/retry@v4
         with:
           timeout_minutes: 10
           max_attempts: 3
           retry_wait_seconds: 15
           shell: bash
           command: |
-            set -e
-            # FIX 2026-06-29: chunked parallel upload. Single curl a 125 KB/s
-            # (Azure-US -> DB3-Recife) nao fecha o budget para .msi 1.4.8 (~26MB).
-            # Split em 4 MiB chunks + 4 curls paralelos por arquivo.
-            CHUNK_BYTES=4194304     # 4 MiB
-            PARALLEL_JOBS=4
-            AUTH_HEADER="Authorization: Bearer ${{env.token }}"
-            GENURL="${{ secrets.GENURL }}/save_custom_client"
-            UUID="${{ env.uuid }}"
-            FILENAME="${{ env.filename }}"
+            curl -i -X POST -H "Content-Type: multipart/form-data" -H "Authorization: Bearer ${{ env.token }}" -F "file=@./SignOutput/${{ env.filename }}.exe" -F "uuid=${{ env.uuid }}" ${{ secrets.GENURL }}/save_custom_client
+            curl -i -X POST -H "Content-Type: multipart/form-data" -H "Authorization: Bearer ${{ env.token }}" -F "file=@./SignOutput/${{ env.filename }}.msi" -F "uuid=${{ env.uuid }}" ${{ secrets.GENURL }}/save_custom_client || true
 
-            upload_one() {
-              local f="$1" idx="$2" total="$3"
-              local attempts=0
-              while [ $attempts -lt 4 ]; do
-                attempts=$((attempts+1))
-                if curl -sS --max-time 240 -o /dev/null \
-                     -H "$AUTH_HEADER" \
-                     -F "file=@${f}" \
-                     -F "uuid=$UUID" \
-                     -F "chunk_index=${idx}" \
-                     -F "total_chunks=${total}" \
-                     -F "filename=${FILENAME}.${ext}" \
-                     "$GENURL"; then
-                  return 0
-                fi
-                sleep $((attempts * 2))
-              done
-              echo "    chunk $idx falhou apos 4 tentativas"
-              return 1
-            }
-            export -f upload_one
-            export AUTH_HEADER GENURL UUID FILENAME
-
-            upload_artifact() {
-              local artifact_path="$1" ext="$2"
-              local chunk_dir
-              chunk_dir="$(mktemp -d)"
-              split -b "$CHUNK_BYTES" -d -a 3 "$artifact_path" "$chunk_dir/chunk_"
-              local files=( "$chunk_dir"/chunk_* )
-              local total="${#files[@]}"
-              echo "  $ext -> $total chunks de 4 MiB"
-              local rc=0 i=0
-              for f in "${files[@]}"; do
-                while [ "$(jobs -rp | wc -l)" -ge "$PARALLEL_JOBS" ]; do
-                  wait -n || rc=$?
-                done
-                upload_one "$f" "$i" "$total" &
-                i=$((i+1))
-              done
-              wait || rc=$?
-              rm -rf "$chunk_dir"
-              return $rc
-            }
-
-            echo "Upload .exe (paralelo):"
-            upload_artifact "./SignOutput/${FILENAME}.exe" exe
-            echo "Upload .msi (paralelo):"
-            upload_artifact "./SignOutput/${FILENAME}.msi" msi
       - name: send file to api server
         if: ${{ env.rdgen == 'false' }}
-        uses: nick-fields/retry@v3
+        uses: nick-fields/retry@v4
         with:
           timeout_minutes: 10
           max_attempts: 3
           retry_wait_seconds: 15
           shell: bash
           command: |
-            curl --fail -i -X POST -H "Content-Type: multipart/form-data" -H "Authorization: Bearer ${{ env.token }}" -F "file=@./SignOutput/${{ env.filename }}.exe" ${{ env.apiServer }}/api/save_custom_client
-            curl --fail -i -X POST -H "Content-Type: multipart/form-data" -H "Authorization: Bearer ${{ env.token }}" -F "file=@./SignOutput/${{ env.filename }}.msi" ${{ env.apiServer }}/api/save_custom_client || true
+            curl -i -X POST -H "Content-Type: multipart/form-data" -H "Authorization: Bearer ${{ env.token }}" -F "file=@./SignOutput/${{ env.filename }}.exe" ${{ env.apiServer }}/api/save_custom_client
+            curl -i -X POST -H "Content-Type: multipart/form-data" -H "Authorization: Bearer ${{ env.token }}" -F "file=@./SignOutput/${{ env.filename }}.msi" ${{ env.apiServer }}/api/save_custom_client || true
 
   cleanup:
     needs: [build-for-windows-flutter]
@@ -838,6 +816,6 @@ jobs:
     if: always()
     steps:
       - name: Delete secrets artifact
-        uses: geekyeggo/delete-artifact@v5
+        uses: geekyeggo/delete-artifact@v6
         with:
           name: encrypted-secrets-zip
